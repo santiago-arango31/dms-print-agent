@@ -269,7 +269,8 @@ async def _mdns_discover(timeout: float = 4.0) -> list:
 
 # ── TCP port scan (Phase 2) ───────────────────────────────────────────────────
 
-_SCAN_PORTS = [9100, 631, 515]
+_DEFAULT_SCAN_PORTS = [9100]
+_ALL_SCAN_PORTS = [9100, 631, 515]
 
 
 async def _probe_port(
@@ -326,16 +327,18 @@ async def _tcp_scan(
     subnet: Optional[str],
     timeout: float,
     concurrency: int,
+    scan_all_ports: bool = False,
 ) -> list:
-    """Scan the local subnet for printers on ports 9100 (ZPL), 631 (IPP), 515 (LPD)."""
+    """Scan the local subnet for printers. Default: port 9100 only (ZPL)."""
     effective_subnet = subnet or detect_local_subnet()
     ips = generate_ip_range(effective_subnet)
+    ports = _ALL_SCAN_PORTS if scan_all_ports else _DEFAULT_SCAN_PORTS
 
     semaphore = asyncio.Semaphore(concurrency)
     tasks = [
         _probe_port(ip, port, semaphore, timeout)
         for ip in ips
-        for port in _SCAN_PORTS
+        for port in ports
     ]
     results = await asyncio.gather(*tasks)
     found_ports = [r for r in results if r is not None]
@@ -377,6 +380,7 @@ async def discover_printers(
     timeout: float = 1.5,
     concurrency: int = 100,
     mdns_timeout: float = 4.0,
+    scan_all_ports: bool = False,
 ) -> list:
     """
     Discover all network printers (label printers and regular printers).
@@ -384,20 +388,21 @@ async def discover_printers(
     Runs two phases in parallel:
       - mDNS/Bonjour: instant discovery for advertising printers; works even
         with Wi-Fi AP client isolation (multicast bypasses it).
-      - TCP scan: ports 9100 / 631 / 515 across the real local subnet
-        (CIDR derived from actual interface netmask, not hardcoded /24).
+      - TCP scan: port 9100 by default (ZPL). Pass scan_all_ports=True to
+        also probe 631 (IPP) and 515 (LPD).
 
     Results are merged by (host, port); mDNS wins on metadata when both
     phases find the same device.
 
     Args:
-        subnet:       CIDR like "192.168.1.0/24", or None to auto-detect.
-        timeout:      Per-IP TCP connect timeout in seconds.
-        concurrency:  Max simultaneous TCP probes.
-        mdns_timeout: Seconds to listen for mDNS announcements.
+        subnet:         CIDR like "192.168.1.0/24", or None to auto-detect.
+        timeout:        Per-IP TCP connect timeout in seconds.
+        concurrency:    Max simultaneous TCP probes.
+        mdns_timeout:   Seconds to listen for mDNS announcements.
+        scan_all_ports: Also scan ports 631 (IPP) and 515 (LPD).
     """
     mdns_task = asyncio.create_task(_mdns_discover(mdns_timeout))
-    tcp_task = asyncio.create_task(_tcp_scan(subnet, timeout, concurrency))
+    tcp_task = asyncio.create_task(_tcp_scan(subnet, timeout, concurrency, scan_all_ports))
 
     mdns_results, tcp_results = await asyncio.gather(mdns_task, tcp_task)
 

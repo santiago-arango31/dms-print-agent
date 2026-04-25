@@ -48,6 +48,7 @@ class DiscoverRequest(BaseModel):
     timeout: float = Field(1.5, ge=0.2, le=10.0)
     concurrency: int = Field(100, ge=10, le=250)
     mdns_timeout: float = Field(4.0, ge=1.0, le=15.0)
+    scan_all_ports: bool = False          # True → also probe 631 (IPP), 515 (LPD)
 
 
 class PrintRequest(BaseModel):
@@ -101,6 +102,7 @@ async def discover(req: DiscoverRequest):
         timeout=req.timeout,
         concurrency=req.concurrency,
         mdns_timeout=req.mdns_timeout,
+        scan_all_ports=req.scan_all_ports,
     )
 
     _registry = {p["host"]: p for p in printers}
