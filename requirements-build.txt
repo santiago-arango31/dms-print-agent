@@ -1,3 +1,11 @@
 -r requirements.txt
-rumps>=0.4.0
+
+# Empaquetado
 pyinstaller>=6.3.0
+
+# Icono en la bandeja del sistema. No hay una biblioteca que sirva en los dos
+# sistemas, así que cada uno trae la suya y tray_app.py despacha según el
+# sistema operativo. Sin ellas el agente igual arranca (en primer plano).
+rumps>=0.4.0; sys_platform == "darwin"
+pystray>=0.19.5; sys_platform != "darwin"
+pillow>=10.0.0; sys_platform != "darwin"
