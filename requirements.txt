@@ -2,3 +2,9 @@ fastapi>=0.104.0
 uvicorn>=0.24.0
 netifaces>=0.11.0
 zeroconf>=0.131.0
+# El trabajador habla con el servidor del WMS por HTTP asíncrono.
+httpx>=0.27.0
+# Colas locales en Windows (cable/USB). El código lo importa dentro de un
+# try/except y solo en Windows, pero sin declararlo el instalador de Windows
+# salía sin él y la impresión por cable reventaba en el equipo del cliente.
+pywin32>=306; sys_platform == "win32"

@@ -1,29 +1,35 @@
 """
-WMS Print Agent — runs on the user's machine (outside Docker).
-Serves on http://localhost:9200
+Agente de impresión del WMS — corre en el equipo del usuario, fuera de Docker.
 
-Endpoints:
-  GET  /health          → { status, version }
-  GET  /subnet          → { subnet }
-  GET  /printers        → { printers: [...] }   (last discovered set)
-  GET  /local-printers  → { printers: [...] }   (colas locales: CUPS/Windows)
-  POST /discover        → { printers: [...], scan_time_ms }
-  POST /print           → { success, message }
+Lo importante de esta versión: el agente HALA su trabajo del servidor en vez de
+esperar a que el navegador se lo empuje. El bucle vive en ``worker.py`` y
+arranca con el proceso; si el supervisor cierra la pestaña a mitad de una orden
+de 300 rótulos, la orden termina igual. Lo que queda aquí es el servidor local
+que necesita el ASISTENTE del navegador para tres cosas que solo se pueden
+hacer desde este equipo: mirar la subred, listar las colas del sistema y sacar
+una etiqueta de prueba.
 
-/print accepts two formats:
-  • Content-Type: application/json  body: { host, port, zpl } | { queue, zpl }
-  • Content-Type: text/plain        body: <raw ZPL>
-    query params: ?printer=<name>  OR  ?host=<ip>&port=<n>  OR  ?queue=<cola>
+  GET  /health          → estado, versión y resumen del sondeo
+  GET  /status          → detalle: emparejado, cola local pendiente, último error
+  POST /pair            → recibe servidor + token del asistente (emparejamiento)
+  GET  /subnet          → subred detectada
+  GET  /printers        → último escaneo
+  GET  /local-printers  → colas del sistema (cable/USB)
+  POST /discover        → escanea la subred
+  POST /print           → etiqueta de PRUEBA (solo desde el asistente)
 
-F4 (cable/USB): una impresora conectada por cable al PC del agente vive como
-COLA local (CUPS en macOS/Linux, spooler en Windows). /local-printers las
-lista y /print con {queue} envía el ZPL crudo (raw) a esa cola.
+Sobre /print: sigue existiendo porque registrar una impresora exige verla
+imprimir antes de darla de alta, y eso ocurre cuando todavía no existe del lado
+del servidor. Ya NO es por donde salen los trabajos reales. Y el origen está
+acotado: antes el agente aceptaba CUALQUIER origen, de modo que cualquier
+pestaña abierta en ese PC podía escanear la subred e imprimir; ahora solo los
+orígenes declarados en la configuración.
 """
 
 import asyncio
-import os
+import contextlib
+import logging
 import platform
-import subprocess
 import time
 from typing import Optional
 
@@ -32,18 +38,64 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+import config
+import spool
 from scanner import discover_printers as _scan, detect_local_subnet as _detect_subnet
+from sending import list_local_queues, send_zpl_to_queue, send_zpl_tcp
+from worker import PullWorker
 
-VERSION = "1.1.0"
+VERSION = "1.4.0"
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("wms.agent")
+
+CONFIG = config.load()
+WORKER = PullWorker(CONFIG, VERSION)
 
 app = FastAPI(title="WMS Print Agent", version=VERSION, docs_url="/docs")
 
+# Origen acotado: solo el WMS de este equipo. Ver la nota del encabezado.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=CONFIG.ui_origins,
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+def _worker_died(task: "asyncio.Task") -> None:
+    """Una tarea de fondo cuya excepción nadie recoge muere en silencio y deja
+    al agente aparentando salud. Aquí se registra y se marca, para que /status
+    y la bandeja del sistema digan la verdad."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        WORKER.crashed = f"{type(exc).__name__}: {exc}"
+        log.exception("El trabajador de impresión se detuvo por un error", exc_info=exc)
+
+
+@app.on_event("startup")
+async def _start_worker() -> None:
+    app.state.worker_task = asyncio.create_task(WORKER.run())
+    app.state.worker_task.add_done_callback(_worker_died)
+    log.info(
+        "Agente v%s · servidor %s · %s",
+        VERSION,
+        CONFIG.server_url,
+        "emparejado" if CONFIG.is_paired else "SIN EMPAREJAR (esperando al asistente)",
+    )
+
+
+@app.on_event("shutdown")
+async def _stop_worker() -> None:
+    WORKER.stop()
+    task = getattr(app.state, "worker_task", None)
+    if task is not None:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=5)
 
 # In-memory printer registry populated by /discover
 # key: host IP, value: printer dict
@@ -69,95 +121,49 @@ class PrintRequest(BaseModel):
 
 # ── Colas locales (cable/USB) ────────────────────────────────────────────────
 
-def _list_local_queues() -> list:
-    """Colas de impresión del PC del agente.
-    macOS/Linux: CUPS vía `lpstat -p` (+ estado). Windows: win32print."""
-    queues = []
-    system = platform.system()
-    if system == "Windows":
-        try:
-            import win32print  # type: ignore
-            for flags, desc, name, comment in win32print.EnumPrinters(
-                win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
-            ):
-                queues.append({"queue": name, "state": "disponible", "backend": "windows"})
-        except Exception as e:
-            return [{"error": f"win32print no disponible: {e}"}]
-        return queues
-    # macOS / Linux — CUPS. OJO: macOS LOCALIZA lpstat -p e ignora LANG
-    # ("la impresora X está inactiva"), así que los NOMBRES salen de
-    # `lpstat -e` (solo nombres, sin prosa) y el estado se detecta por
-    # palabras clave en inglés y español sobre `lpstat -p`.
-    try:
-        names_out = subprocess.run(
-            ["lpstat", "-e"], capture_output=True, text=True, timeout=8
-        )
-        names = [n.strip() for n in names_out.stdout.splitlines() if n.strip()]
-        states_out = subprocess.run(
-            ["lpstat", "-p"], capture_output=True, text=True, timeout=8
-        )
-        state_lines = states_out.stdout.splitlines()
-        for name in names:
-            line = next((l for l in state_lines if name in l), "")
-            paused = any(k in line.lower() for k in ("disabled", "desactivada", "paused", "detenida"))
-            queues.append({
-                "queue": name,
-                "state": "pausada" if paused else "disponible",
-                "backend": "cups",
-            })
-    except FileNotFoundError:
-        return [{"error": "lpstat (CUPS) no disponible en este equipo"}]
-    except Exception as e:
-        return [{"error": str(e)}]
-    return queues
-
-
-def _send_zpl_to_queue(queue: str, zpl) -> dict:
-    """ZPL crudo a la cola local. macOS/Linux: `lp -d <cola> -o raw`.
-    Windows: win32print con RAW datatype."""
-    data = zpl.encode("utf-8") if isinstance(zpl, str) else zpl
-    system = platform.system()
-    if system == "Windows":
-        try:
-            import win32print  # type: ignore
-            handle = win32print.OpenPrinter(queue)
-            try:
-                win32print.StartDocPrinter(handle, 1, ("WMS ZPL", None, "RAW"))
-                win32print.StartPagePrinter(handle)
-                win32print.WritePrinter(handle, data)
-                win32print.EndPagePrinter(handle)
-                win32print.EndDocPrinter(handle)
-            finally:
-                win32print.ClosePrinter(handle)
-            return {"success": True, "message": f"Enviado a la cola {queue} ({len(data)} bytes)"}
-        except Exception as e:
-            return {"success": False, "message": f"La cola {queue} rechazó el trabajo: {e}"}
-    try:
-        proc = subprocess.run(
-            ["lp", "-d", queue, "-o", "raw", "-"],
-            input=data, capture_output=True, timeout=20
-        )
-        if proc.returncode == 0:
-            return {"success": True, "message": f"Enviado a la cola {queue} ({len(data)} bytes)"}
-        err = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()
-        return {"success": False, "message": f"La cola {queue} rechazó el trabajo: {err or 'error de lp'}"}
-    except FileNotFoundError:
-        return {"success": False, "message": "lp (CUPS) no disponible en este equipo"}
-    except subprocess.TimeoutExpired:
-        return {"success": False, "message": f"Timeout al entregar a la cola {queue}"}
-    except Exception as e:
-        return {"success": False, "message": str(e)}
-
-
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 @app.get("/health")
 def health():
+    """Lo mínimo que el asistente pregunta para decir «agente en línea».
+
+    ``status`` refleja el TRABAJADOR, no el servidor local: un agente que
+    contesta pero no hala trabajo no está en línea para nadie."""
+    alive = WORKER.crashed is None
     return {
-        "status": "ok",
+        "status": "ok" if alive else "degradado",
         "version": VERSION,
         "printers_in_registry": len(_registry),
+        "paired": CONFIG.is_paired,
+        "worker_alive": alive,
     }
+
+
+@app.get("/status")
+def status():
+    """Detalle para la bandeja del sistema y para soporte. Nunca el token."""
+    return {"version": VERSION, "config": CONFIG.redacted(), **WORKER.snapshot()}
+
+
+class PairRequest(BaseModel):
+    """Emparejamiento desde el asistente: el navegador acaba de dar de alta el
+    agente en el servidor y le pasa la credencial recién emitida, para que
+    nadie tenga que copiar un token a mano en una bodega."""
+
+    server_url: str = Field(..., min_length=8)
+    token: str = Field(..., min_length=8)
+
+
+@app.post("/pair")
+def pair(req: PairRequest):
+    """Guarda servidor y token, y despierta el sondeo sin reiniciar nada."""
+    CONFIG.server_url = req.server_url.rstrip("/")
+    CONFIG.token = req.token
+    config.save(CONFIG)
+    WORKER.unauthorized = False
+    WORKER.last_error = None
+    log.info("Agente emparejado con %s", CONFIG.server_url)
+    return {"paired": True, "server_url": CONFIG.server_url}
 
 
 @app.get("/subnet")
@@ -179,7 +185,7 @@ def list_printers():
 @app.get("/local-printers")
 def local_printers():
     """Colas de impresión locales del PC (cable/USB): CUPS o Windows."""
-    return {"printers": _list_local_queues(), "platform": platform.system()}
+    return {"printers": list_local_queues(), "platform": platform.system()}
 
 
 @app.post("/discover")
@@ -221,12 +227,15 @@ async def print_label(
     port: int = Query(9100, description="Override: printer port"),
     queue: Optional[str] = Query(None, description="Cola local (cable/USB)"),
 ):
-    """
-    Send ZPL to a printer via TCP socket, or to a LOCAL QUEUE (cable/USB).
+    """Etiqueta de PRUEBA desde el asistente — no es la vía de los trabajos.
 
-    JSON body:   { "host": "...", "port": 9100, "zpl": "^XA..." }
-                 { "queue": "ZT411_USB", "zpl": "^XA..." }
-    Plain body:  raw ZPL text, use ?printer=name or ?host=ip&port=n or ?queue=q
+    Los trabajos reales los hala el trabajador con la credencial del agente. Esto
+    existe para el paso del asistente en que hay que ver imprimir a la impresora
+    ANTES de darla de alta, cuando todavía no existe del lado del servidor.
+
+    Cuerpo JSON:  { "host": "...", "port": 9100, "zpl": "^XA..." }
+                  { "queue": "ZT411_USB", "zpl": "^XA..." }
+    Cuerpo plano: ZPL crudo, con ?printer=nombre | ?host=ip&port=n | ?queue=cola
     """
     content_type = request.headers.get("content-type", "")
 
@@ -237,7 +246,7 @@ async def print_label(
         if target_queue:
             if not zpl.strip():
                 return {"success": False, "message": "ZPL vacío."}
-            return _send_zpl_to_queue(target_queue, zpl)
+            return send_zpl_to_queue(target_queue, zpl)
         target_host = body.get("host") or host
         target_port = int(body.get("port") or port)
     else:
@@ -247,7 +256,7 @@ async def print_label(
         if queue:
             if not zpl.strip():
                 return {"success": False, "message": "ZPL vacío."}
-            return _send_zpl_to_queue(queue, zpl)
+            return send_zpl_to_queue(queue, zpl)
         target_host = host
         target_port = port
 
@@ -271,36 +280,13 @@ async def print_label(
     if not zpl.strip():
         return {"success": False, "message": "ZPL vacío."}
 
-    return await _send_zpl(target_host, target_port, zpl)
-
-
-# ── TCP send helper ───────────────────────────────────────────────────────────
-
-async def _send_zpl(host: str, port: int, zpl: str) -> dict:
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port), timeout=5.0
-        )
-        data = zpl.encode("utf-8") if isinstance(zpl, str) else zpl
-        writer.write(data)
-        await writer.drain()
-        writer.close()
-        try:
-            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
-        except Exception:
-            pass
-        return {"success": True, "message": f"Enviado a {host}:{port} ({len(data)} bytes)"}
-    except asyncio.TimeoutError:
-        return {"success": False, "message": f"Timeout al conectar con {host}:{port}"}
-    except ConnectionRefusedError:
-        return {"success": False, "message": f"Conexión rechazada por {host}:{port}"}
-    except OSError as e:
-        return {"success": False, "message": str(e)}
+    return await send_zpl_tcp(target_host, target_port, zpl)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print(f"WMS Print Agent v{VERSION} — http://localhost:9200")
-    print("Docs: http://localhost:9200/docs")
+    print(f"Agente de impresión WMS v{VERSION} — http://localhost:9200")
+    print(f"Configuración: {config.config_path()}")
+    print(f"Cola local pendiente: {spool.pending_count()} trabajo(s)")
     uvicorn.run(app, host="127.0.0.1", port=9200, reload=False)
