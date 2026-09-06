@@ -65,6 +65,11 @@ class PullWorker:
         self.last_error: Optional[str] = None
         self.unauthorized = False
         self.crashed: Optional[str] = None
+        # Quién es este agente PARA EL SERVIDOR. El asistente del WMS lo
+        # necesita para amarrar a este equipo la impresora que acaba de probar;
+        # sin ese amarre la impresora queda registrada pero ningún agente puede
+        # tomar sus trabajos, y todo lo que se le mande se queda en la cola.
+        self.identity: Optional[Dict[str, Any]] = None
         # El evento NACE DENTRO del bucle, no aquí. En Python 3.9 —la versión
         # que corre en los equipos de bodega— un asyncio.Event() creado al
         # importar el módulo queda atado al bucle de ese momento, y esperar en
@@ -87,6 +92,8 @@ class PullWorker:
                     await self._sleep(self.cfg.poll_interval_seconds * 4)
                     continue
                 try:
+                    if self.identity is None:
+                        await self._identify(client)
                     job = await self._next_job(client)
                     self.last_error = None
                     backoff = _BACKOFF_START
@@ -128,6 +135,28 @@ class PullWorker:
         if response.status_code == 401:
             raise Unauthorized()
         return response
+
+    async def _identify(self, client: httpx.AsyncClient) -> None:
+        """Pregunta al servidor quién es este agente. Una sola vez por
+        credencial: la respuesta no cambia mientras el token sea el mismo."""
+        response = self._check(
+            await client.get(
+                f"{self.cfg.api_base}/labels/agents/me", headers=self._headers()
+            )
+        )
+        response.raise_for_status()
+        data = response.json()
+        self.identity = {
+            "print_agent_id": data.get("print_agent_id"),
+            "agent_code": data.get("agent_code"),
+            "agent_name": data.get("agent_name"),
+            "warehouse_id": data.get("warehouse_id"),
+        }
+        log.info(
+            "Identificado como %s (id %s)",
+            self.identity.get("agent_code"),
+            self.identity.get("print_agent_id"),
+        )
 
     async def _next_job(self, client: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
         """Pide trabajo. 204 = no hay, que es el caso normal."""
@@ -282,6 +311,8 @@ class PullWorker:
 
     def _on_unauthorized(self) -> None:
         self.unauthorized = True
+        # La identidad pertenecía a la credencial que acaban de rechazar.
+        self.identity = None
         self.last_error = (
             "El servidor rechazó la credencial de este agente. "
             "Pídele a tu supervisor que lo registre de nuevo."
@@ -303,6 +334,10 @@ class PullWorker:
             "server_url": self.cfg.server_url,
             "pending_jobs": spool.pending_count(),
             "last_error": self.last_error,
+            # Con esto el asistente del WMS sabe a qué agente amarrar la
+            # impresora que acaba de registrar. Es identidad, no credencial:
+            # el token no sale de aquí nunca.
+            "identity": self.identity,
         }
 
 

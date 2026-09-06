@@ -162,6 +162,8 @@ def pair(req: PairRequest):
     config.save(CONFIG)
     WORKER.unauthorized = False
     WORKER.last_error = None
+    # Credencial nueva, identidad nueva: la anterior podía ser de otro agente.
+    WORKER.identity = None
     log.info("Agente emparejado con %s", CONFIG.server_url)
     return {"paired": True, "server_url": CONFIG.server_url}
 
