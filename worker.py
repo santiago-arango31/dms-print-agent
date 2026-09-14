@@ -53,6 +53,12 @@ _BACKOFF_MAX = 60
 
 _HTTP_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 
+# Con la credencial rechazada el agente no se queda mudo para siempre: vuelve a
+# preguntar quién es cada minuto. Un 401 puede ser pasajero (una base de
+# desarrollo recién restaurada, un despliegue a medias) y el agente que ya no
+# pregunta nunca se entera de que lo volvieron a registrar.
+_UNAUTHORIZED_RETRY_SECONDS = 60
+
 
 class Unauthorized(Exception):
     """El servidor rechazó la credencial (401): revocada o inexistente."""
@@ -64,6 +70,9 @@ class PullWorker:
         self.version = version
         self.last_error: Optional[str] = None
         self.unauthorized = False
+        # 401 seguidos. La cola local se descarta al SEGUNDO, no al primero:
+        # con uno solo, un tropiezo del servidor tiraba trabajos a medias.
+        self._unauthorized_strikes = 0
         self.crashed: Optional[str] = None
         # Quién es este agente PARA EL SERVIDOR. El asistente del WMS lo
         # necesita para amarrar a este equipo la impresora que acaba de probar;
@@ -86,14 +95,28 @@ class PullWorker:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             await self._resume_spool(client)
             while not self._stopping():
-                if not self.cfg.is_paired or self.unauthorized:
+                if not self.cfg.is_paired:
                     # Sin credencial no hay nada que sondear. Se espera a que
                     # el asistente empareje (POST /pair) en vez de gritar.
-                    await self._sleep(self.cfg.poll_interval_seconds * 4)
+                    await self._sleep_until(
+                        lambda: self.cfg.is_paired, self.cfg.poll_interval_seconds * 4
+                    )
                     continue
+                if self.unauthorized:
+                    # Rechazado: se vuelve a preguntar cada minuto, no cada 5 s.
+                    # Pero si alguien lo empareja de nuevo (POST /pair baja la
+                    # bandera) se despierta al segundo: esperar el minuto
+                    # entero dejaba al asistente diciendo «aún no confirma».
+                    await self._sleep_until(
+                        lambda: not self.unauthorized, _UNAUTHORIZED_RETRY_SECONDS
+                    )
+                    if self._stopping():
+                        continue
                 try:
                     if self.identity is None:
                         await self._identify(client)
+                        self.unauthorized = False
+                        self._unauthorized_strikes = 0
                     job = await self._next_job(client)
                     self.last_error = None
                     backoff = _BACKOFF_START
@@ -115,6 +138,15 @@ class PullWorker:
 
     def _stopping(self) -> bool:
         return self._stop is not None and self._stop.is_set()
+
+    async def _sleep_until(self, done, seconds: float) -> None:
+        """Espera hasta ``seconds`` mirando cada segundo si ya pasó lo que se
+        esperaba. POST /pair corre en otro hilo del servidor local, así que se
+        lee una bandera en vez de compartir un evento de asyncio entre hilos."""
+        waited = 0.0
+        while waited < seconds and not done() and not self._stopping():
+            await self._sleep(1)
+            waited += 1
 
     async def _sleep(self, seconds: float) -> None:
         """Espera interrumpible: al parar el agente no se queda colgado el
@@ -311,12 +343,16 @@ class PullWorker:
 
     def _on_unauthorized(self) -> None:
         self.unauthorized = True
+        self._unauthorized_strikes += 1
         # La identidad pertenecía a la credencial que acaban de rechazar.
         self.identity = None
         self.last_error = (
             "El servidor rechazó la credencial de este agente. "
-            "Pídele a tu supervisor que lo registre de nuevo."
+            "Vuelve a emparejarlo desde Impresoras en el WMS."
         )
+        if self._unauthorized_strikes < 2:
+            log.error("%s Se reintenta en %ss.", self.last_error, _UNAUTHORIZED_RETRY_SECONDS)
+            return
         dropped = spool.purge_all()
         log.error("%s Trabajos descartados: %s", self.last_error, dropped or "ninguno")
 
@@ -326,6 +362,9 @@ class PullWorker:
         return {
             "paired": self.cfg.is_paired,
             "unauthorized": self.unauthorized,
+            # authorized = el servidor YA reconoció la credencial. paired solo
+            # dice que hay un token guardado, no que sirva.
+            "authorized": self.identity is not None and not self.unauthorized,
             # Si el trabajador murió, el agente NO está sano por más que su
             # servidor local conteste. Sale en /status para que la bandeja del
             # sistema y el asistente lo digan en vez de aparentar normalidad.

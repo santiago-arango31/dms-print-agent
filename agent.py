@@ -136,6 +136,13 @@ def health():
         "printers_in_registry": len(_registry),
         "paired": CONFIG.is_paired,
         "worker_alive": alive,
+        # El servidor reconoce la credencial (no basta con tenerla guardada).
+        "authorized": WORKER.identity is not None and not WORKER.unauthorized,
+        "unauthorized": WORKER.unauthorized,
+        # «pull» = este agente hala los trabajos del servidor. Un agente sin
+        # esta marca es de antes del sondeo: imprime la prueba del asistente
+        # pero NUNCA toma un trabajo, y la pantalla tiene que poder decirlo.
+        "capabilities": ["pull", "pair", "local-printers"],
     }
 
 
