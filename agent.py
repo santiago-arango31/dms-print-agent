@@ -28,6 +28,7 @@ orígenes declarados en la configuración.
 
 import asyncio
 import contextlib
+import threading
 import logging
 import platform
 import time
@@ -77,8 +78,23 @@ def _worker_died(task: "asyncio.Task") -> None:
         log.exception("El trabajador de impresión se detuvo por un error", exc_info=exc)
 
 
+# El trabajador es UNO por proceso. tray_app.py levanta dos servidores —IPv4 e
+# IPv6—, cada uno en su hilo y con su propio bucle, y cada uno dispara el
+# startup. Con dos trabajadores sobre el mismo PullWorker, el segundo le
+# cambiaba el evento de parada al primero y este moría con «attached to a
+# different loop»: el agente se declaraba degradado aunque el otro siguiera
+# sondeando. El bucle que lo arranca es su dueño; el otro servidor no lo toca.
+_worker_lock = threading.Lock()
+_worker_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
 @app.on_event("startup")
 async def _start_worker() -> None:
+    global _worker_loop
+    with _worker_lock:
+        if _worker_loop is not None:
+            return
+        _worker_loop = asyncio.get_running_loop()
     app.state.worker_task = asyncio.create_task(WORKER.run())
     app.state.worker_task.add_done_callback(_worker_died)
     log.info(
@@ -91,6 +107,10 @@ async def _start_worker() -> None:
 
 @app.on_event("shutdown")
 async def _stop_worker() -> None:
+    if _worker_loop is not None and asyncio.get_running_loop() is not _worker_loop:
+        # El otro servidor se cierra: la parada se le pide al bucle dueño.
+        _worker_loop.call_soon_threadsafe(WORKER.stop)
+        return
     WORKER.stop()
     task = getattr(app.state, "worker_task", None)
     if task is not None:
