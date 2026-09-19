@@ -1,0 +1,11 @@
+# Un entorno virtual no se versiona: se reconstruye con requirements.txt.
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Salidas de PyInstaller. El instalable se publica como release, no como commit.
+build/
+dist/
+
+.DS_Store
